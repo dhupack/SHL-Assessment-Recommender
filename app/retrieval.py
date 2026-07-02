@@ -48,9 +48,16 @@ class HybridRetriever:
                 return
             from fastembed import TextEmbedding
 
-            model = TextEmbedding(model_name=_EMBED_MODEL)
-            vecs = np.array(list(model.embed(a.search_text for a in self.assessments)),
-                            dtype=np.float32)
+            # threads=1 keeps onnxruntime's per-thread memory arenas from ballooning
+            # RSS (~2.6 GB default -> ~250 MB); required to fit a 512 MB instance.
+            model = TextEmbedding(model_name=_EMBED_MODEL, threads=1)
+            # parallel=1 disables fastembed's multiprocessing, which would otherwise
+            # fork a worker per CPU core for this batch — each loading its own
+            # onnxruntime copy and spiking RSS to ~2.6 GB. Single-process keeps it
+            # ~160 MB, well within a 512 MB instance.
+            vecs = np.array(
+                list(model.embed((a.search_text for a in self.assessments), parallel=1)),
+                dtype=np.float32)
             # Normalize once so cosine == dot product.
             vecs /= (np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-9)
             self._embed_model = model
