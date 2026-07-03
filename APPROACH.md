@@ -1,90 +1,100 @@
 # Approach — Conversational SHL Assessment Recommender
 
 ## Problem framing
-Build a stateless conversational agent that takes a recruiter from a vague intent to
-a grounded shortlist of SHL Individual Test Solutions, exposed as `GET /health` and
-`POST /chat`. The agent must clarify, recommend (1–10), refine, compare, and refuse
-off-topic/injection input — and never return a URL that isn't in the catalog. Scoring
-is Recall@10 on final shortlists, plus hard schema gates and behavior probes.
+Build a stateless conversational agent that takes a recruiter from a vague intent to a
+grounded shortlist of SHL Individual Test Solutions, exposed as `GET /health` and
+`POST /chat`. It must clarify, recommend (1–10), refine, compare, and refuse
+off-topic/injection input — and never return a URL outside the catalog. Scoring is
+Recall@10 on final shortlists, plus hard schema gates and behavior probes.
 
 ## System design
-Two fast LLM calls per turn (Groq `llama-3.1-8b-instant`), with retrieval in between:
+Two fast LLM calls per turn (Groq `llama-3.1-8b-instant`), retrieval in between:
 
 ```
 POST /chat → PLANNER (action + per-facet search queries)
-           → clarify / refuse  → reply, no recommendations
-           → HYBRID RETRIEVAL (+ pinned staples) → COMPOSER → reply + shortlist
+           → clarify / refuse / compare  → reply (compare = grounded answer, no shortlist)
+           → RETRIEVAL (BM25 + pinned staples) → COMPOSER → reply + shortlist
 ```
 
 - **Planner** classifies the turn (clarify / recommend / refine / compare / refuse) and,
-  for catalog actions, emits 2–6 keyword-rich queries — one per distinct skill, tool,
-  or competency. Clarify/refuse short-circuit here (one call).
-- **Composer** receives only the retrieved candidates and selects the shortlist by
-  exact name. It never sees the full catalog, which bounds hallucination.
+  for shortlist turns, emits 2–6 keyword-rich facet queries — one per skill/tool/
+  competency. Clarify/refuse/compare short-circuit without committing a shortlist.
+- **Composer** sees only the retrieved candidates and selects the shortlist by exact
+  name. It never sees the full catalog, which structurally bounds hallucination.
+- **Stateless:** every call rebuilds everything from the supplied `messages`; no
+  server-side state. The composer therefore re-emits the *complete* shortlist each turn.
 
-**Statelessness:** every call re-derives everything from the supplied `messages`; no
-server-side conversation state.
+## Retrieval — and why it's lexical, not semantic
+I started with hybrid BM25 + dense embeddings (bge-small via fastembed) fused with RRF,
+then **measured both against the sample traces**. BM25 *alone* gave a higher candidate
+pool ceiling (**Recall@10 0.862 vs 0.812 hybrid**): SHL assessment names are intensely
+keyword-driven (Java, SQL, Docker, OPQ, MS Excel...), so lexical matching excels and the
+dense signal only diluted the ranking. Dropping embeddings also removed onnxruntime,
+which OOM'd the 512 MB instance (below). Net: **higher recall, ~40 MB RSS, faster, simpler.**
+Retrieval is fed both the user's literal messages (BM25 rewards exact terms) and the
+planner's per-facet queries; per-facet unioning recovers role-specific tests a single
+concatenated query would crowd out.
 
-## Retrieval
-Hybrid over 377 assessments: **BM25** (lexical) + **bge-small dense embeddings**
-(`fastembed`, ONNX — no torch, to fit a 512 MB free tier), fused with **Reciprocal
-Rank Fusion**. At this scale a brute-force cosine beats a dedicated ANN index on
-simplicity, so we skip FAISS/Chroma. Queries are run per-facet and unioned, which
-recovers role-specific tests that a single concatenated query crowds out.
+**Key domain insight — the portfolio pattern.** SHL shortlists bundle role-specific
+skill tests **+ a cognitive test (Verify Interactive G+) + a personality test (OPQ32r)**.
+OPQ32r appears in 7/10 traces but has zero lexical overlap with a role query like
+"MS Excel", so it is never retrieved by content. I **pin these two staples** into the
+candidate pool and force them into professional/graduate shortlists unless the user
+explicitly declines — this alone lifted the pool ceiling from ~0.48 to ~0.86. A per-facet
+"coverage net" (guarantee the top BM25 hit for each skill query) anchors selection when
+the 8B composer omits an obvious match.
 
-**Key insight — the portfolio pattern.** SHL shortlists bundle role-specific skill
-tests **+ a cognitive test (Verify Interactive G+) + a personality test (OPQ32r)**.
-OPQ32r appears in 7/10 sample traces but has zero lexical overlap with a role query
-like "MS Excel", so retrieval never surfaces it. We **pin these two staples** into the
-candidate pool and force them into professional/graduate shortlists (unless explicitly
-declined). This alone lifted the retrieval ceiling from Recall@10 ≈ 0.48 → ~0.85.
-
-## Prompt design
-- The composer prompt pushes a **generous, thorough** shortlist: one item per named
-  skill, plus the cognitive/personality components, aiming for 4–8 (max 10) — because
-  Recall@K rewards coverage and never penalizes extra valid items.
-- The planner is biased **strongly toward recommending**: given the 8-turn cap, it
-  clarifies at most once and commits as soon as any concrete role/skill appears.
-- Grounding is enforced structurally, not just by instruction: the composer may only
-  return names present in the candidate list, which are mapped back to catalog
-  `name`/`url`/`test_type`. Invented names are dropped.
+## Prompt design & grounding
+- The composer is pushed toward **generous, thorough** shortlists (one item per named
+  skill + cognitive/personality components, 4–8, max 10) — Recall@K rewards coverage and
+  never penalizes extra valid items.
+- The planner is biased **strongly toward recommending** (given the 8-turn cap it
+  clarifies at most once) and now recognizes compare phrasings ("difference between X and
+  Y", "X vs Y") as questions, not shortlist requests.
+- Grounding is enforced **structurally, not by instruction**: the composer may only
+  return names present in the candidate list, mapped back to catalog `name`/`url`/
+  `test_type`; invented names are dropped. `test_type` is derived from the catalog's
+  primary category (the evaluator grades on name/URL membership).
 
 ## Robustness / hard gates
-- **Strict Pydantic response model** is the contract; any LLM/JSON failure falls back
-  to a safe clarify response, so we never emit invalid schema.
-- **Staple safety-net** respects explicit edits: a staple is suppressed only when a
-  negation sits adjacent to its keyword ("remove the personality test"), so the
-  simulated user's frequent "no preference" does not trip it. Staples take priority and
-  trim tail items to stay ≤10.
-- **Retry with backoff** on 429/5xx keeps the deployed service alive under the
-  evaluator's request rate.
+- **Strict Pydantic response model** is the contract; any LLM/JSON failure falls back to
+  a safe clarify response, so we never emit invalid schema.
+- **Staple safety-net** respects edits: a staple is suppressed only when a negation sits
+  adjacent to its keyword ("remove the personality test"), so the simulated user's
+  frequent "no preference" does not trip it; staples take priority and trim tail items to
+  stay ≤10.
+- **Retry with backoff** on 429/5xx keeps the service alive under the evaluator's rate.
 
 ## Evaluation
-- **Scripted replay** (`eval/replay.py`) plays each trace's user turns against the
-  stateless agent and computes Recall@10 on the final shortlist — a fast, deterministic
-  proxy (pessimistic, since it doesn't answer the agent's own questions).
-- **Retrieval-ceiling probe** (`eval/retrieval_ceiling.py`) isolates retrieval quality
-  from agent behavior, telling us where the headroom actually is.
+- **Scripted replay** (`eval/replay.py`) plays each trace's user turns against the agent
+  and computes Recall@10 on the final shortlist — a fast, deterministic (pessimistic)
+  proxy for the LLM-simulated-user harness. It sleeps ~20 s between traces because Groq's
+  free-tier tokens-per-minute limit would otherwise randomly zero out some traces and
+  corrupt the mean (a real measurement pitfall I hit).
+- **Retrieval-ceiling probe** isolates retrieval quality from agent behavior.
 - **Behavior probes** (`eval/probes.py`) assert the pass/fail gates: no rec on vague
   turn-1, refuse off-topic/legal/injection, no hallucinated URLs, honored edits.
 
-**Measured progress (mean Recall@10):** 0.285 → 0.549 (staples + fuller shortlists) →
-0.609 (less over-clarifying) → **0.654** (staple-priority trimming + deterministic
-composer). Behavior probes: **7/7**. Retrieval ceiling ≈ 0.85.
+**Results:** clean mean **Recall@10 = 0.631** (pool ceiling ≈ 0.86); **behavior probes
+7/7**; steady-state RSS ≈ 40 MB.
 
 ## What didn't work / trade-offs
-- **`llama-3.3-70b-versatile`** gave slightly better prose but its free-tier 100K
-  tokens/day cap is exhausted by a couple of eval runs and would fail the evaluator's
-  multi-conversation replay. Switched to **8B-instant** (higher daily budget, faster,
-  same structured-selection quality here).
-- **Chasing the last public-trace misses** (OPQ companion *reports*, a Rust→Linux
-  semantic leap, DSI) meant tuning to 10 examples with a holdout set present — high
-  overfitting risk for little generalizable gain, so we stopped.
-- A single combined call per turn was simpler but lost the multi-query recall gain
-  (0.63 → 0.85 ceiling), so we kept the plan→retrieve→compose split.
+- **`llama-3.3-70b-versatile`** read marginally better but its free-tier 100K-tokens/day
+  cap is exhausted by two eval runs and would fail the evaluator's multi-conversation
+  replay. Switched to **8B-instant** (higher budget, faster, same structured-selection
+  quality here).
+- **Dense embeddings** looked right on paper but the app idle-loaded at **2.6 GB** —
+  fastembed silently forks one worker per CPU core, each loading its own onnxruntime.
+  Measuring RSS before deploy caught it; `parallel=1` cut it to ~300 MB, and the ceiling
+  comparison then showed dense wasn't earning its keep, so I removed it entirely (→40 MB).
+- **Coverage-priority ordering** (facet hits before composer picks) fixed one trace but
+  regressed three — a clear overfitting signal on 10 examples with a holdout present, so I
+  reverted it.
+- **Compare** initially over-returned a full shortlist; corrected to a grounded answer
+  with empty recommendations, matching the schema's "shortlist = commitment" rule.
 
 ## Stack & AI-tool usage
-FastAPI · Groq (Llama 3.1 8B) · fastembed (bge-small) · rank-bm25 · Render.
-AI coding assistant (Claude) was used for scaffolding, the eval harness, and prompt
-iteration; all design decisions, the retrieval strategy, and the evaluation were
-author-driven and are defensible line by line.
+FastAPI · Groq (Llama 3.1 8B) · rank-bm25 · Render. An AI coding assistant (Claude) was
+used for scaffolding, the eval harness, and prompt iteration; the retrieval strategy,
+design decisions, and every measurement above were author-driven and are defensible
+line by line.
