@@ -29,6 +29,19 @@ def _warmup() -> None:
         pass
 
 
+@app.get("/")
+def root() -> dict:
+    """Friendly landing response so the bare URL isn't a bare 404."""
+    return {
+        "service": "SHL Conversational Assessment Recommender",
+        "status": "running",
+        "endpoints": {
+            "GET /health": "readiness check",
+            "POST /chat": "send {\"messages\": [...]}, returns reply + recommendations",
+        },
+    }
+
+
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok"}
