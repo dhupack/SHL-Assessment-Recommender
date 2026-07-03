@@ -8,12 +8,15 @@ off-topic/injection input — and never return a URL outside the catalog. Scorin
 Recall@10 on final shortlists, plus hard schema gates and behavior probes.
 
 ## System design
-Two fast LLM calls per turn (Groq `llama-3.1-8b-instant`), retrieval in between:
+Per turn we make two fast LLM calls (Groq `llama-3.1-8b-instant`, used only for
+reasoning/dialogue) with keyword retrieval (BM25) in between — no embedding model:
 
 ```
-POST /chat → PLANNER (action + per-facet search queries)
-           → clarify / refuse / compare  → reply (compare = grounded answer, no shortlist)
-           → RETRIEVAL (BM25 + pinned staples) → COMPOSER → reply + shortlist
+POST /chat
+   -> PLANNER  (LLM: pick action + per-facet search queries)
+        -> clarify / refuse / compare  -> reply only (compare = grounded answer, no shortlist)
+        -> RETRIEVAL (BM25 keyword search + pinned staples)
+             -> COMPOSER (LLM: write reply + select shortlist from candidates)
 ```
 
 - **Planner** classifies the turn (clarify / recommend / refine / compare / refuse) and,
@@ -86,7 +89,7 @@ the 8B composer omits an obvious match.
 - **Dense embeddings** looked right on paper but the app idle-loaded at **2.6 GB** —
   fastembed silently forks one worker per CPU core, each loading its own onnxruntime.
   Measuring RSS before deploy caught it; `parallel=1` cut it to ~300 MB, and the ceiling
-  comparison then showed dense wasn't earning its keep, so I removed it entirely (→40 MB).
+  comparison then showed dense wasn't earning its keep, so I removed it entirely (down to ~40 MB).
 - **Coverage-priority ordering** (facet hits before composer picks) fixed one trace but
   regressed three — a clear overfitting signal on 10 examples with a holdout present, so I
   reverted it.
