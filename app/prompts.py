@@ -26,6 +26,13 @@ using only CANDIDATES descriptions, and still include the compared items in the 
 If the user just changed a constraint (e.g. "add personality tests", "drop the SQL \
 one"), UPDATE the shortlist accordingly — keep what still fits, honor removals.
 
+CRITICAL: "recommended_names" must always contain the COMPLETE current shortlist — \
+every assessment that belongs in the final list THIS turn, re-listed in full. This is \
+a stateless system: you must re-emit the whole list every turn, even when the user is \
+only confirming ("locking it in", "that works") or making a small change. Describing \
+changes in "reply" is NOT enough — if it should be in the shortlist, its exact name \
+MUST appear in "recommended_names". Never return an empty list when recommending.
+
 Rules:
 - Keep "reply" concise and professional. Do NOT put URLs or tables in "reply" — the \
   system attaches structured recommendations separately.

@@ -133,14 +133,14 @@ class Agent:
         )
 
     def _gather_candidates(self, plan: _Plan, messages: list[Message]) -> list[Assessment]:
-        queries = list(plan.search_queries)
+        # BM25 rewards the user's literal keywords (Java, SQL, MS Excel...), which the
+        # planner's paraphrased queries can miss. Feed BOTH: the raw user messages and
+        # the planner's per-facet queries.
+        user_msgs = [m.content for m in messages if m.role == "user" and m.content.strip()]
+        queries = user_msgs + list(plan.search_queries)
         if not queries:
-            # fall back to the latest user message
-            last_user = next((m.content for m in reversed(messages)
-                              if m.role == "user"), "")
-            if last_user:
-                queries = [last_user]
-        pool = self.retriever.search_many(queries, per_query=12, limit=20)
+            queries = [messages[-1].content] if messages else []
+        pool = self.retriever.search_many(queries, per_query=12, limit=24)
         # Pin staples (dedupe by url) so the agent can add the portfolio components.
         have = {a.url for a in pool}
         for url in STAPLE_URLS:
@@ -150,8 +150,8 @@ class Agent:
                     pool.append(a)
         return pool
 
-    def _compose(self, messages: list[Message],
-                 candidates: list[Assessment]) -> ChatResponse:
+    def _compose(self, messages: list[Message], candidates: list[Assessment],
+                 facet_queries: list[str] | None = None) -> ChatResponse:
         system = build_turn_prompt(candidates)
         raw = self._chat_json(system, messages, temperature=0.0)
         by_name = {a.name.lower(): a for a in candidates}
@@ -162,6 +162,25 @@ class Agent:
             if a and a.url not in seen:   # catalog-only, no dupes
                 seen.add(a.url)
                 recs.append(Recommendation(**a.to_recommendation()))
+        # Fallback: a commit turn must never return empty. If the model narrated the
+        # shortlist in prose but left recommended_names empty (common on refine/confirm
+        # turns), seed from the top BM25 candidates — they are the relevant matches.
+        if not recs:
+            for a in candidates[:6]:
+                if a.url not in seen:
+                    seen.add(a.url)
+                    recs.append(Recommendation(**a.to_recommendation()))
+        # Skill-coverage net: for each planner facet query, guarantee its single best
+        # BM25 hit is in the shortlist. The 8B composer sometimes omits an obvious
+        # match (e.g. "MS Excel" for an Excel role) even when it is a candidate; this
+        # anchors coverage in retrieval. Extra valid items don't hurt Recall@10.
+        for q in (facet_queries or []):
+            if len(recs) >= 9:  # leave room for staples
+                break
+            hits = self.retriever.search(q, top_k=1)
+            if hits and hits[0][0].url not in seen:
+                seen.add(hits[0][0].url)
+                recs.append(Recommendation(**hits[0][0].to_recommendation()))
         recs = self._ensure_staples(recs, candidates, messages)
         reply = str(raw.get("reply", "")).strip() or \
             "Here are the assessments that best fit your needs."
@@ -240,7 +259,7 @@ class Agent:
                 recommendations=[], end_of_conversation=False,
             )
         try:
-            return self._compose(messages, candidates)
+            return self._compose(messages, candidates, plan.search_queries)
         except Exception:
             return ChatResponse(
                 reply="Could you clarify the key skills and seniority for this role?",

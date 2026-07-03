@@ -30,8 +30,11 @@ def run() -> None:
     agent.retriever.warmup()
     traces = load_traces()
 
+    import time
     recalls = []
-    for t in traces:
+    for ti, t in enumerate(traces):
+        if ti:
+            time.sleep(20)  # stay under Groq free-tier tokens-per-minute during batch
         history: list[Message] = []
         final_recs: list[str] = []
         for i, um in enumerate(t["user_messages"]):
